@@ -1,0 +1,28 @@
+# Go build artifacts
+go.mod
+go.sum
+
+# Binaries
+bob-sre-agent
+sre-ai-agent
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test binary, build with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+
+# IDE specific files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS specific files
+.DS_Store
+Thumbs.db

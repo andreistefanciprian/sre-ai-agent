@@ -81,6 +81,24 @@ func (c *Client) generateIssueBody(data *PodIssueData) string {
 	}
 	body.WriteString(fmt.Sprintf("- **Detected At:** %s\n\n", time.Now().Format("2006-01-02 15:04:05 MST")))
 
+	// AI Analysis (if available)
+	if c.aiClient != nil {
+		analysis, err := c.aiClient.AnalyzePodIssue(data.Pod, data.Issues)
+		if err == nil && analysis != nil {
+			body.WriteString("### AI Analysis\n\n")
+			body.WriteString("**Summary:**\n")
+			body.WriteString(fmt.Sprintf("> %s\n\n", analysis.Summary))
+			if len(analysis.RootCauses) > 0 {
+				body.WriteString("**Probable Root Causes:**\n")
+				for i, cause := range analysis.RootCauses {
+					body.WriteString(fmt.Sprintf("%d. %s\n", i+1, cause))
+				}
+				body.WriteString("\n")
+			}
+		}
+		// Silently ignore AI errors to avoid breaking issue creation
+	}
+
 	// Issues
 	body.WriteString("### Detected Issues\n\n")
 	for i, issue := range data.Issues {
