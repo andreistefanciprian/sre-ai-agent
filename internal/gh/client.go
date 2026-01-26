@@ -5,16 +5,18 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/andreistefanciprian/bob-sre-agent/internal/ai"
 	"github.com/google/go-github/v57/github"
 	"golang.org/x/oauth2"
 )
 
 // Client wraps the GitHub client with repository information
 type Client struct {
-	client *github.Client
-	owner  string
-	repo   string
-	ctx    context.Context
+	client   *github.Client
+	owner    string
+	repo     string
+	ctx      context.Context
+	aiClient *ai.Client
 }
 
 // NewClient creates a new GitHub client
@@ -40,11 +42,15 @@ func NewClient(token, owner, repo string) (*Client, error) {
 
 	client := github.NewClient(tc)
 
+	// Initialize AI client (optional, won't fail if not configured)
+	aiClient := ai.NewClientFromEnv()
+
 	return &Client{
-		client: client,
-		owner:  owner,
-		repo:   repo,
-		ctx:    ctx,
+		client:   client,
+		owner:    owner,
+		repo:     repo,
+		ctx:      ctx,
+		aiClient: aiClient,
 	}, nil
 }
 
