@@ -1,7 +1,3 @@
-# Go build artifacts
-go.mod
-go.sum
-
 # Binaries
 bob-sre-agent
 sre-ai-agent
