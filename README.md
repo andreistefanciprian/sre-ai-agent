@@ -2,6 +2,14 @@
 
 A read-only Kubernetes monitoring agent that detects pod issues (CrashLoopBackOff, OOMKilled, ImagePullBackOff, etc.), optionally analyzes them with an LLM, and reports findings via GitHub issues.
 
+GitHub issues created by the agent:
+
+![GitHub Issues](gh_issues.png)
+
+Issue detail with LLM analysis and remediation steps:
+
+![GitHub Issue Details](gh_issue_details.png)
+
 ## Prerequisites
 
 - Go 1.21+
