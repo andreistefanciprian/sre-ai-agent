@@ -8,11 +8,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andreistefanciprian/sre-ai-agent/internal/agent"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
+
+// PodIssueReporter defines the interface for reporting pod issues to an external tracker (e.g. GitHub).
+type PodIssueReporter interface {
+	IsEnabled() bool
+	ReportPodIssueWithAnalysis(podName, namespace string, issues []string, duration time.Duration, pod *corev1.Pod, llmSummary string, llmRootCauses []string) error
+	ResolvePodIssue(namespace, podName string, duration time.Duration) error
+}
 
 // PodIssue tracks a pod with problems and when we first detected it
 type PodIssue struct {
@@ -23,6 +31,7 @@ type PodIssue struct {
 	Issues    []string
 	Timer     *time.Timer
 	Pod       *corev1.Pod
+	Reported  bool // true if issue has been reported to GitHub
 }
 
 // PodMonitor handles pod monitoring using informers
@@ -34,6 +43,8 @@ type PodMonitor struct {
 	problemPodsMux  sync.Mutex
 	issueWaitPeriod time.Duration
 	logger          *Logger
+	issueReporter   PodIssueReporter
+	analyzer        *agent.Analyzer
 }
 
 // NewPodMonitor creates a new pod monitor with informer
@@ -61,6 +72,16 @@ func NewPodMonitor(clientset *kubernetes.Clientset, namespace string, resyncPeri
 		issueWaitPeriod: issueWaitPeriod,
 		logger:          logger,
 	}
+}
+
+// SetIssueReporter sets the issue reporter for the monitor
+func (pm *PodMonitor) SetIssueReporter(reporter PodIssueReporter) {
+	pm.issueReporter = reporter
+}
+
+// SetAnalyzer sets the LLM analyzer for the monitor
+func (pm *PodMonitor) SetAnalyzer(analyzer *agent.Analyzer) {
+	pm.analyzer = analyzer
 }
 
 // Start begins monitoring pods with event handlers
@@ -165,16 +186,38 @@ func (pm *PodMonitor) handlePodUpdate(oldPod, newPod *corev1.Pod) {
 func (pm *PodMonitor) handlePodDelete(pod *corev1.Pod) {
 	// Remove from issue tracking if present
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	wasTracked := false
+
 	pm.problemPodsMux.Lock()
 	if existingIssue, exists := pm.problemPods[podKey]; exists {
+		wasTracked = true
+		duration := time.Since(existingIssue.FirstSeen)
 		pm.logger.Info("Pod deleted with tracked issues: %s", podKey)
 		if existingIssue.Timer != nil {
 			existingIssue.Timer.Stop()
 			pm.logger.Debug("Timer cancelled for deleted pod %s", podKey)
 		}
+		// Close GitHub issue if one exists for this pod
+		if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
+			pm.logger.Info("Closing GitHub issue for deleted pod %s", podKey)
+			if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, duration); err != nil {
+				pm.logger.Error("Failed to close GitHub issue for deleted pod: %v", err)
+			}
+		}
 		delete(pm.problemPods, podKey)
 	}
 	pm.problemPodsMux.Unlock()
+
+	// Only try to close GitHub issue if we weren't tracking it locally
+	// (in case we restarted and lost local state)
+	if !wasTracked && pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
+		go func() {
+			if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, 0); err != nil {
+				// Silently ignore - issue may not exist
+				pm.logger.Debug("No GitHub issue to close for pod %s/%s", pod.Namespace, pod.Name)
+			}
+		}()
+	}
 
 	timestamp := time.Now().Format("15:04:05")
 	if pm.namespace == "" {
@@ -334,10 +377,17 @@ func (pm *PodMonitor) trackPodIssues(pod *corev1.Pod) {
 	// If no issues, remove from tracking and cancel any pending timers
 	if len(issues) == 0 {
 		if existingIssue, exists := pm.problemPods[podKey]; exists {
-			pm.logger.Info("Issue resolved: pod=%s, duration=%v", podKey, time.Since(existingIssue.FirstSeen).Round(time.Second))
+			duration := time.Since(existingIssue.FirstSeen)
+			pm.logger.Info("Issue resolved: pod=%s, duration=%v", podKey, duration.Round(time.Second))
 			if existingIssue.Timer != nil {
 				existingIssue.Timer.Stop()
 				pm.logger.Debug("Timer cancelled for pod %s", podKey)
+			}
+			// Close GitHub issue if enabled
+			if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
+				if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, duration); err != nil {
+					pm.logger.Error("Failed to close GitHub issue: %v", err)
+				}
 			}
 			delete(pm.problemPods, podKey)
 		}
@@ -385,10 +435,14 @@ func (pm *PodMonitor) reportPodIssue(issue *PodIssue) {
 
 	pm.logger.Debug("reportPodIssue: generating report for pod %s", issue.PodKey)
 
-	// Check if issue still exists
+	// Check if issue still exists and hasn't been reported yet
 	if _, exists := pm.problemPods[issue.PodKey]; !exists {
 		pm.logger.Debug("Issue no longer tracked for pod %s, skipping report", issue.PodKey)
 		return // Issue was resolved
+	}
+	if issue.Reported {
+		pm.logger.Debug("Issue already reported for pod %s, skipping", issue.PodKey)
+		return
 	}
 
 	// Re-check current state
@@ -443,8 +497,53 @@ func (pm *PodMonitor) reportPodIssue(issue *PodIssue) {
 	fmt.Println(strings.Repeat("=", 80))
 	fmt.Println()
 
-	// Remove from tracking after reporting
-	delete(pm.problemPods, issue.PodKey)
+	// Analyze with LLM if enabled
+	var llmSummary string
+	var llmRootCauses []string
+	if pm.analyzer != nil && pm.analyzer.IsEnabled() {
+		pm.logger.Info("Analyzing pod issue with LLM for %s", issue.PodKey)
+		analysis, err := pm.analyzer.AnalyzePodIssue(context.Background(), issue.Pod, currentIssues, duration)
+		if err != nil {
+			pm.logger.Error("LLM analysis failed: %v", err)
+		} else {
+			llmSummary = analysis.Summary
+			llmRootCauses = analysis.RootCauses
+			pm.logger.Info("LLM analysis complete for %s", issue.PodKey)
+
+			// Print analysis to console
+			fmt.Println("\nAI Analysis:")
+			fmt.Printf("  Summary: %s\n", analysis.Summary)
+			if len(analysis.RootCauses) > 0 {
+				fmt.Println("  Root Causes:")
+				for i, cause := range analysis.RootCauses {
+					fmt.Printf("    %d. %s\n", i+1, cause)
+				}
+			}
+			fmt.Println()
+		}
+	}
+
+	// Report to GitHub if enabled
+	if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
+		pm.logger.Info("Creating GitHub issue for pod %s", issue.PodKey)
+		err := pm.issueReporter.ReportPodIssueWithAnalysis(
+			issue.PodName,
+			issue.Namespace,
+			currentIssues,
+			duration,
+			issue.Pod,
+			llmSummary,
+			llmRootCauses,
+		)
+		if err != nil {
+			pm.logger.Error("Failed to create GitHub issue: %v", err)
+		} else {
+			pm.logger.Info("GitHub issue created/updated for pod %s", issue.PodKey)
+		}
+	}
+
+	// Mark as reported (keep tracking until pod is healthy or deleted)
+	issue.Reported = true
 }
 
 // ListCurrentPods lists all pods currently in the cache

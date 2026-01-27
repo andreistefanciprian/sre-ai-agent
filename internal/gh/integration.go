@@ -9,7 +9,7 @@ import (
 
 // IssueReporter handles reporting pod issues to GitHub
 type IssueReporter struct {
-	client      *Client
+	client      IssueManager
 	clusterName string
 	enabled     bool
 	// Track created issues to avoid duplicates
@@ -17,7 +17,7 @@ type IssueReporter struct {
 }
 
 // NewIssueReporter creates a new GitHub issue reporter
-func NewIssueReporter(client *Client, clusterName string) *IssueReporter {
+func NewIssueReporter(client IssueManager, clusterName string) *IssueReporter {
 	return &IssueReporter{
 		client:      client,
 		clusterName: clusterName,
@@ -35,6 +35,19 @@ func (r *IssueReporter) ReportPodIssue(
 	duration time.Duration,
 	pod *corev1.Pod,
 ) error {
+	return r.ReportPodIssueWithAnalysis(podName, namespace, issues, duration, pod, "", nil)
+}
+
+// ReportPodIssueWithAnalysis reports a pod issue to GitHub with LLM analysis
+func (r *IssueReporter) ReportPodIssueWithAnalysis(
+	podName string,
+	namespace string,
+	issues []string,
+	duration time.Duration,
+	pod *corev1.Pod,
+	llmSummary string,
+	llmRootCauses []string,
+) error {
 	if !r.enabled {
 		return fmt.Errorf("GitHub integration is not enabled")
 	}
@@ -42,12 +55,14 @@ func (r *IssueReporter) ReportPodIssue(
 	podKey := fmt.Sprintf("%s/%s", namespace, podName)
 
 	data := &PodIssueData{
-		PodName:     podName,
-		Namespace:   namespace,
-		Issues:      issues,
-		Duration:    duration,
-		Pod:         pod,
-		ClusterName: r.clusterName,
+		PodName:       podName,
+		Namespace:     namespace,
+		Issues:        issues,
+		Duration:      duration,
+		Pod:           pod,
+		ClusterName:   r.clusterName,
+		LLMSummary:    llmSummary,
+		LLMRootCauses: llmRootCauses,
 	}
 
 	// Check if we already have an issue for this pod

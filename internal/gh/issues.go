@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andreistefanciprian/sre-ai-agent/internal/k8s"
 	"github.com/google/go-github/v57/github"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -16,7 +17,9 @@ type PodIssueData struct {
 	Issues        []string
 	Duration      time.Duration
 	Pod           *corev1.Pod
-	ClusterName   string // Optional: cluster identifier
+	ClusterName   string   // Optional: cluster identifier
+	LLMSummary    string   // Optional: AI-generated summary
+	LLMRootCauses []string // Optional: AI-generated root causes
 }
 
 // CreateIssue creates a GitHub issue for a pod problem
@@ -81,6 +84,24 @@ func (c *Client) generateIssueBody(data *PodIssueData) string {
 	}
 	body.WriteString(fmt.Sprintf("- **Detected At:** %s\n\n", time.Now().Format("2006-01-02 15:04:05 MST")))
 
+	// AI Analysis (if available)
+	if data.LLMSummary != "" || len(data.LLMRootCauses) > 0 {
+		body.WriteString("### AI Analysis\n\n")
+
+		if data.LLMSummary != "" {
+			body.WriteString("**Summary:**\n")
+			body.WriteString(fmt.Sprintf("> %s\n\n", data.LLMSummary))
+		}
+
+		if len(data.LLMRootCauses) > 0 {
+			body.WriteString("**Probable Root Causes:**\n")
+			for i, cause := range data.LLMRootCauses {
+				body.WriteString(fmt.Sprintf("%d. %s\n", i+1, cause))
+			}
+			body.WriteString("\n")
+		}
+	}
+
 	// Issues
 	body.WriteString("### Detected Issues\n\n")
 	for i, issue := range data.Issues {
@@ -124,24 +145,15 @@ func (c *Client) generateIssueBody(data *PodIssueData) string {
 		}
 	}
 
-	// Pod spec info
-	body.WriteString("### Pod Specification\n\n")
+	// Pod description (JSON)
+	body.WriteString("### Pod Description\n\n")
 	body.WriteString("<details>\n<summary>Click to expand</summary>\n\n")
-
-	body.WriteString("**Containers:**\n")
-	for _, container := range data.Pod.Spec.Containers {
-		body.WriteString(fmt.Sprintf("- `%s` - Image: `%s`\n", container.Name, container.Image))
+	podJSON, err := k8s.DescribePod(data.Pod)
+	if err == nil {
+		body.WriteString("```json\n")
+		body.WriteString(podJSON)
+		body.WriteString("\n```\n\n")
 	}
-	body.WriteString("\n")
-
-	if len(data.Pod.Labels) > 0 {
-		body.WriteString("**Labels:**\n```yaml\n")
-		for k, v := range data.Pod.Labels {
-			body.WriteString(fmt.Sprintf("%s: %s\n", k, v))
-		}
-		body.WriteString("```\n\n")
-	}
-
 	body.WriteString("</details>\n\n")
 
 	// Footer
@@ -153,7 +165,7 @@ func (c *Client) generateIssueBody(data *PodIssueData) string {
 
 // generateIssueLabels creates appropriate labels for the issue
 func (c *Client) generateIssueLabels(data *PodIssueData) []string {
-	labels := []string{"pod-issue", "automated"}
+	labels := []string{"sre-agent"}
 
 	// Add namespace label
 	labels = append(labels, fmt.Sprintf("namespace:%s", data.Namespace))
@@ -163,31 +175,7 @@ func (c *Client) generateIssueLabels(data *PodIssueData) []string {
 		labels = append(labels, fmt.Sprintf("cluster:%s", data.ClusterName))
 	}
 
-	// Add labels based on issue type
-	for _, issue := range data.Issues {
-		issueLower := strings.ToLower(issue)
-		if strings.Contains(issueLower, "crashloopbackoff") {
-			labels = append(labels, "crashloop")
-		}
-		if strings.Contains(issueLower, "imagepullbackoff") {
-			labels = append(labels, "image-pull")
-		}
-		if strings.Contains(issueLower, "pending") {
-			labels = append(labels, "pending")
-		}
-		if strings.Contains(issueLower, "terminated") {
-			labels = append(labels, "terminated")
-		}
-	}
-
-	// Add severity label based on duration
-	if data.Duration > 10*time.Minute {
-		labels = append(labels, "severity:high")
-	} else if data.Duration > 5*time.Minute {
-		labels = append(labels, "severity:medium")
-	} else {
-		labels = append(labels, "severity:low")
-	}
+	// Add other labels here as needed
 
 	// Deduplicate labels
 	return deduplicateLabels(labels)

@@ -5,10 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/andreistefanciprian/bob-sre-agent/internal/k8s"
+	"github.com/andreistefanciprian/sre-ai-agent/internal/agent"
+	"github.com/andreistefanciprian/sre-ai-agent/internal/gh"
+	"github.com/andreistefanciprian/sre-ai-agent/internal/k8s"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -19,6 +22,13 @@ func main() {
 	issueWaitPeriod := flag.Duration("issue-wait", 15*time.Second, "Time to wait before reporting pod issues (avoids transient issues)")
 	logLevel := flag.String("log-level", "info", "Logging level: debug, info, warn, error")
 	listOnly := flag.Bool("list", false, "List current pods and exit (don't watch)")
+
+	// GitHub integration flag (credentials via environment variables only)
+	enableGitHub := flag.Bool("github", false, "Enable GitHub issue creation (configure via GITHUB_* env vars)")
+
+	// LLM analysis flag (credentials via environment variables only)
+	enableLLM := flag.Bool("llm", false, "Enable LLM analysis of pod issues (configure via OPENAI_* env vars)")
+
 	flag.Parse()
 
 	// Parse log level
@@ -68,6 +78,33 @@ func main() {
 
 	// Create pod monitor
 	monitor := k8s.NewPodMonitor(clientset, *namespace, *resyncPeriod, *issueWaitPeriod, logger)
+
+	// Set up GitHub integration if enabled
+	if *enableGitHub {
+		ghClient, err := gh.NewClientFromEnv()
+		if err != nil {
+			log.Fatalf("Failed to create GitHub client: %v", err)
+		}
+
+		clusterName := os.Getenv("CLUSTER_NAME")
+		reporter := gh.NewIssueReporter(ghClient, clusterName)
+		monitor.SetIssueReporter(reporter)
+		log.Printf("GitHub integration enabled (auth: %s): issues will be created in %s/%s with label 'sre-agent'",
+			ghClient.GetAuthType(), ghClient.GetOwner(), ghClient.GetRepo())
+	}
+
+	// Set up LLM analysis if enabled
+	if *enableLLM {
+		llmClient, err := agent.NewClientFromEnv()
+		if err != nil {
+			log.Fatalf("Failed to create LLM client: %v", err)
+		}
+
+		analyzer := agent.NewAnalyzer(llmClient)
+		monitor.SetAnalyzer(analyzer)
+		log.Printf("LLM analysis enabled (model: %s): issues will be analyzed before reporting",
+			llmClient.GetModel())
+	}
 
 	// Create context for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
