@@ -18,8 +18,10 @@ import (
 // PodIssueReporter defines the interface for reporting pod issues to an external tracker (e.g. GitHub).
 type PodIssueReporter interface {
 	IsEnabled() bool
-	ReportPodIssueWithAnalysis(podName, namespace string, issues []string, duration time.Duration, pod *corev1.Pod, llmSummary string, llmRootCauses []string) error
-	ResolvePodIssue(namespace, podName string, duration time.Duration) error
+	// ReportPodIssueWithAnalysis reports a problem pod. Pods of the same workload share one issue.
+	ReportPodIssueWithAnalysis(workload Workload, podName string, issues []string, duration time.Duration, pod *corev1.Pod, llmSummary string, llmRootCauses []string) error
+	// ResolvePodIssue closes the issue of a workload. Call it only when no pod of the workload has problems.
+	ResolvePodIssue(workload Workload, duration time.Duration) error
 }
 
 // PodIssue tracks a pod with problems and when we first detected it
@@ -27,6 +29,7 @@ type PodIssue struct {
 	PodKey    string
 	PodName   string
 	Namespace string
+	Workload  Workload
 	FirstSeen time.Time
 	Issues    []string
 	Timer     *time.Timer
@@ -45,6 +48,7 @@ type PodMonitor struct {
 	logger          *Logger
 	issueReporter   PodIssueReporter
 	analyzer        *agent.Analyzer
+	resolver        *WorkloadResolver
 }
 
 // NewPodMonitor creates a new pod monitor with informer
@@ -71,6 +75,7 @@ func NewPodMonitor(clientset *kubernetes.Clientset, namespace string, resyncPeri
 		problemPods:     make(map[string]*PodIssue),
 		issueWaitPeriod: issueWaitPeriod,
 		logger:          logger,
+		resolver:        NewWorkloadResolver(clientset, logger),
 	}
 }
 
@@ -186,39 +191,21 @@ func (pm *PodMonitor) handlePodUpdate(oldPod, newPod *corev1.Pod) {
 func (pm *PodMonitor) handlePodDelete(pod *corev1.Pod) {
 	// Remove from issue tracking if present
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
-	wasTracked := false
-
 	pm.problemPodsMux.Lock()
 	if existingIssue, exists := pm.problemPods[podKey]; exists {
-		wasTracked = true
 		duration := time.Since(existingIssue.FirstSeen)
 		pm.logger.Info("Pod deleted with tracked issues: %s", podKey)
 		if existingIssue.Timer != nil {
 			existingIssue.Timer.Stop()
 			pm.logger.Debug("Timer cancelled for deleted pod %s", podKey)
 		}
-		// Close GitHub issue if one exists for this pod
-		if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
-			pm.logger.Info("Closing GitHub issue for deleted pod %s", podKey)
-			if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, duration); err != nil {
-				pm.logger.Error("Failed to close GitHub issue for deleted pod: %v", err)
-			}
-		}
 		delete(pm.problemPods, podKey)
+		pm.resolveWorkloadIfClear(existingIssue.Workload, duration)
 	}
 	pm.problemPodsMux.Unlock()
 
-	// Only try to close GitHub issue if we weren't tracking it locally
-	// (in case we restarted and lost local state)
-	if !wasTracked && pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
-		go func() {
-			if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, 0); err != nil {
-				// Silently ignore - issue may not exist
-				pm.logger.Debug("No GitHub issue to close for pod %s/%s", pod.Namespace, pod.Name)
-			}
-		}()
-	}
-
+	// Pods that were never tracked as problematic are ignored on purpose. With one issue per
+	// workload, deleting a healthy replica must not close the issue of its broken siblings.
 	timestamp := time.Now().Format("15:04:05")
 	if pm.namespace == "" {
 		fmt.Printf("[%s] 🔴 POD DELETED: %s (namespace: %s)\n", timestamp, pod.Name, pod.Namespace)
@@ -312,16 +299,22 @@ func (pm *PodMonitor) detectPodIssues(pod *corev1.Pod) []string {
 	// Check if pod is stuck in pending
 	if pod.Status.Phase == corev1.PodPending {
 		podAge := time.Since(pod.CreationTimestamp.Time)
-		if podAge > 1*time.Minute {
+		if podAge > pendingGracePeriod {
 			issues = append(issues, fmt.Sprintf("Pod stuck in Pending state for %v", podAge.Round(time.Second)))
+			// Explain why the scheduler could not place the pod (e.g. insufficient cpu)
+			if cond := schedulingFailure(pod); cond != nil {
+				issues = append(issues, fmt.Sprintf("Pod cannot be scheduled: %s - %s", cond.Reason, cond.Message))
+			}
 		}
 	}
 
 	// Check container statuses
 	for _, containerStatus := range pod.Status.ContainerStatuses {
-		// Check if container is not ready
-		if !containerStatus.Ready && pod.Status.Phase == corev1.PodRunning {
-			if containerStatus.State.Waiting != nil {
+		// Check if container is not ready. A container that fails to start (bad image, missing
+		// ConfigMap, ...) never runs, so its pod stays Pending and must be checked regardless of the phase.
+		waiting := containerStatus.State.Waiting
+		if !containerStatus.Ready && (pod.Status.Phase == corev1.PodRunning || isFailingWaitState(waiting)) {
+			if waiting != nil {
 				issues = append(issues, fmt.Sprintf("Container '%s' not ready: %s - %s",
 					containerStatus.Name,
 					containerStatus.State.Waiting.Reason,
@@ -352,12 +345,11 @@ func (pm *PodMonitor) detectPodIssues(pod *corev1.Pod) []string {
 
 	// Check init container statuses
 	for _, initStatus := range pod.Status.InitContainerStatuses {
-		if initStatus.State.Waiting != nil &&
-			(initStatus.State.Waiting.Reason == "ImagePullBackOff" ||
-				initStatus.State.Waiting.Reason == "ErrImagePull") {
-			issues = append(issues, fmt.Sprintf("Init container '%s': %s",
+		if isFailingWaitState(initStatus.State.Waiting) {
+			issues = append(issues, fmt.Sprintf("Init container '%s' not ready: %s - %s",
 				initStatus.Name,
-				initStatus.State.Waiting.Reason))
+				initStatus.State.Waiting.Reason,
+				initStatus.State.Waiting.Message))
 		}
 	}
 
@@ -368,6 +360,12 @@ func (pm *PodMonitor) detectPodIssues(pod *corev1.Pod) []string {
 func (pm *PodMonitor) trackPodIssues(pod *corev1.Pod) {
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	issues := pm.detectPodIssues(pod)
+
+	// Resolve the workload before taking the lock because it can call the API.
+	var workload Workload
+	if len(issues) > 0 {
+		workload = pm.resolver.Resolve(context.Background(), pod)
+	}
 
 	pm.logger.Debug("trackPodIssues: checking pod %s", podKey)
 
@@ -383,13 +381,8 @@ func (pm *PodMonitor) trackPodIssues(pod *corev1.Pod) {
 				existingIssue.Timer.Stop()
 				pm.logger.Debug("Timer cancelled for pod %s", podKey)
 			}
-			// Close GitHub issue if enabled
-			if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
-				if err := pm.issueReporter.ResolvePodIssue(pod.Namespace, pod.Name, duration); err != nil {
-					pm.logger.Error("Failed to close GitHub issue: %v", err)
-				}
-			}
 			delete(pm.problemPods, podKey)
+			pm.resolveWorkloadIfClear(existingIssue.Workload, duration)
 		}
 		return
 	}
@@ -414,6 +407,7 @@ func (pm *PodMonitor) trackPodIssues(pod *corev1.Pod) {
 		PodKey:    podKey,
 		PodName:   pod.Name,
 		Namespace: pod.Namespace,
+		Workload:  workload,
 		FirstSeen: time.Now(),
 		Issues:    issues,
 		Pod:       pod,
@@ -426,6 +420,24 @@ func (pm *PodMonitor) trackPodIssues(pod *corev1.Pod) {
 	})
 
 	pm.problemPods[podKey] = podIssue
+}
+
+// resolveWorkloadIfClear closes the workload's issue once none of its pods has problems.
+// The caller must hold problemPodsMux and must already have removed the recovered pod.
+func (pm *PodMonitor) resolveWorkloadIfClear(workload Workload, duration time.Duration) {
+	for _, other := range pm.problemPods {
+		if other.Workload == workload {
+			pm.logger.Debug("Workload %s still has problem pods (e.g. %s), keeping issue open", workload.Key(), other.PodKey)
+			return
+		}
+	}
+	if pm.issueReporter == nil || !pm.issueReporter.IsEnabled() {
+		return
+	}
+	pm.logger.Info("All pods of %s recovered, closing GitHub issue", workload.Key())
+	if err := pm.issueReporter.ResolvePodIssue(workload, duration); err != nil {
+		pm.logger.Error("Failed to close GitHub issue: %v", err)
+	}
 }
 
 // reportPodIssue generates a report for a pod that has been in a problematic state
@@ -527,8 +539,8 @@ func (pm *PodMonitor) reportPodIssue(issue *PodIssue) {
 	if pm.issueReporter != nil && pm.issueReporter.IsEnabled() {
 		pm.logger.Info("Creating GitHub issue for pod %s", issue.PodKey)
 		err := pm.issueReporter.ReportPodIssueWithAnalysis(
+			issue.Workload,
 			issue.PodName,
-			issue.Namespace,
 			currentIssues,
 			duration,
 			issue.Pod,
@@ -591,4 +603,37 @@ func countRestarts(pod *corev1.Pod) int32 {
 		restarts += status.RestartCount
 	}
 	return restarts
+}
+
+// pendingGracePeriod is how long a pod may stay Pending before it is reported.
+const pendingGracePeriod = time.Minute
+
+// normalWaitingReasons are the only waiting reasons the kubelet sets on a healthy container
+// that has not started yet (pkg/kubelet/kubelet_pods.go: ContainerCreating, PodInitializing).
+// Every other reason is a start failure, for example ErrImagePull, ImagePullBackOff,
+// InvalidImageName, CreateContainerConfigError, CreateContainerError, RunContainerError or
+// CrashLoopBackOff. A deny list of normal reasons stays correct when Kubernetes adds new
+// failure reasons.
+var normalWaitingReasons = map[string]bool{
+	"":                  true,
+	"ContainerCreating": true,
+	"PodInitializing":   true,
+}
+
+// isFailingWaitState reports whether a container is waiting because it failed to start.
+func isFailingWaitState(waiting *corev1.ContainerStateWaiting) bool {
+	return waiting != nil && !normalWaitingReasons[waiting.Reason]
+}
+
+// schedulingFailure returns the PodScheduled condition when the scheduler could not place the pod.
+// SchedulingGated is excluded on purpose: the pod is held back deliberately, which is not a failure.
+func schedulingFailure(pod *corev1.Pod) *corev1.PodCondition {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse &&
+			(cond.Reason == corev1.PodReasonUnschedulable || cond.Reason == corev1.PodReasonSchedulerError) {
+			return cond
+		}
+	}
+	return nil
 }

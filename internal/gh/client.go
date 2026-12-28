@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/andreistefanciprian/sre-ai-agent/internal/k8s"
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v57/github"
 	"golang.org/x/oauth2"
@@ -16,8 +17,8 @@ import (
 // Client implements this interface.
 type IssueManager interface {
 	CreateIssue(data *PodIssueData) (*github.Issue, error)
-	FindExistingIssue(namespace, podName string) (*github.Issue, error)
-	UpdateIssue(issueNumber int, data *PodIssueData) (*github.Issue, error)
+	FindExistingIssue(workload k8s.Workload, clusterName string) (*github.Issue, error)
+	AddUpdateComment(issueNumber int, data *PodIssueData) error
 	CloseIssue(issueNumber int, resolution string) error
 }
 

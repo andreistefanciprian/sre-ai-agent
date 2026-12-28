@@ -12,6 +12,7 @@ import (
 
 // PodIssueData contains information about a pod issue to be reported
 type PodIssueData struct {
+	Workload      k8s.Workload // Owner of the pod (e.g. Deployment/web); one GitHub issue per workload
 	PodName       string
 	Namespace     string
 	Issues        []string
@@ -42,25 +43,19 @@ func (c *Client) CreateIssue(data *PodIssueData) (*github.Issue, error) {
 	return issue, nil
 }
 
-// generateIssueTitle creates a concise title for the GitHub issue
-func (c *Client) generateIssueTitle(data *PodIssueData) string {
+// issueTitle returns the title of the issue for a workload. It depends only on the
+// cluster and the workload, so every pod of the workload maps to the same title.
+func issueTitle(clusterName string, workload k8s.Workload) string {
 	clusterPrefix := ""
-	if data.ClusterName != "" {
-		clusterPrefix = fmt.Sprintf("[%s] ", data.ClusterName)
+	if clusterName != "" {
+		clusterPrefix = fmt.Sprintf("[%s] ", clusterName)
 	}
+	return fmt.Sprintf("%sWorkload Issue: %s", clusterPrefix, workload.Key())
+}
 
-	if len(data.Issues) == 1 {
-		// Single issue - use it in the title
-		issue := data.Issues[0]
-		// Truncate if too long
-		if len(issue) > 80 {
-			issue = issue[:77] + "..."
-		}
-		return fmt.Sprintf("%sPod Issue: %s/%s - %s", clusterPrefix, data.Namespace, data.PodName, issue)
-	}
-
-	// Multiple issues
-	return fmt.Sprintf("%sPod Issue: %s/%s - %d problems detected", clusterPrefix, data.Namespace, data.PodName, len(data.Issues))
+// generateIssueTitle creates the title for the GitHub issue
+func (c *Client) generateIssueTitle(data *PodIssueData) string {
+	return issueTitle(data.ClusterName, data.Workload)
 }
 
 // generateIssueBody creates a detailed markdown body for the GitHub issue
@@ -68,10 +63,12 @@ func (c *Client) generateIssueBody(data *PodIssueData) string {
 	var body strings.Builder
 
 	// Header
-	body.WriteString("## Pod Issue Report\n\n")
+	body.WriteString("## Workload Issue Report\n\n")
+	body.WriteString(fmt.Sprintf("- **Workload:** `%s`\n", data.Workload))
+	body.WriteString("\n*Other pods of this workload that fail are added as comments below.*\n\n")
 
 	// Pod details
-	body.WriteString("### Pod Details\n\n")
+	body.WriteString("### First Affected Pod\n\n")
 	body.WriteString(fmt.Sprintf("- **Pod Name:** `%s`\n", data.PodName))
 	body.WriteString(fmt.Sprintf("- **Namespace:** `%s`\n", data.Namespace))
 	if data.ClusterName != "" {
@@ -194,16 +191,18 @@ func deduplicateLabels(labels []string) []string {
 	return result
 }
 
-// FindExistingIssue searches for an existing open issue for the same pod
-// Returns the issue if found, or nil if not found
-func (c *Client) FindExistingIssue(namespace, podName string) (*github.Issue, error) {
-	// Search for open issues with the pod name in the title
-	query := fmt.Sprintf("repo:%s/%s is:issue is:open \"%s/%s\" in:title",
-		c.owner, c.repo, namespace, podName)
+// FindExistingIssue searches for an open issue of the same workload in the same cluster.
+// Returns the issue if found, or nil if not found.
+func (c *Client) FindExistingIssue(workload k8s.Workload, clusterName string) (*github.Issue, error) {
+	title := issueTitle(clusterName, workload)
 
+	// GitHub search matches words, not exact strings: "default/Deployment/app" also matches
+	// "default/Deployment/app-2". Search broadly, then compare the title exactly.
+	query := fmt.Sprintf("repo:%s/%s is:issue is:open \"%s\" in:title",
+		c.owner, c.repo, workload.Key())
 	opts := &github.SearchOptions{
 		ListOptions: github.ListOptions{
-			PerPage: 10,
+			PerPage: 30,
 		},
 	}
 
@@ -212,43 +211,42 @@ func (c *Client) FindExistingIssue(namespace, podName string) (*github.Issue, er
 		return nil, fmt.Errorf("failed to search for existing issues: %v", err)
 	}
 
-	if result.GetTotal() > 0 {
-		// Return the most recent issue
-		return result.Issues[0], nil
+	for _, issue := range result.Issues {
+		if issue.GetTitle() == title {
+			return issue, nil
+		}
 	}
-
 	return nil, nil
 }
 
-// UpdateIssue updates an existing issue with new information
-func (c *Client) UpdateIssue(issueNumber int, data *PodIssueData) (*github.Issue, error) {
-	// Get existing issue
-	existingIssue, _, err := c.client.Issues.Get(c.ctx, c.owner, c.repo, issueNumber)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get existing issue: %v", err)
+// AddUpdateComment posts a comment on an existing issue for another pod of the same workload.
+// The issue description is left untouched, so subscribers are notified and the history is kept.
+func (c *Client) AddUpdateComment(issueNumber int, data *PodIssueData) error {
+	var comment strings.Builder
+	comment.WriteString(fmt.Sprintf("## Another pod is affected: `%s`\n\n", data.PodName))
+	comment.WriteString(fmt.Sprintf("- **Workload:** `%s`\n", data.Workload))
+	comment.WriteString(fmt.Sprintf("- **Namespace:** `%s`\n", data.Namespace))
+	if data.Pod != nil {
+		comment.WriteString(fmt.Sprintf("- **Pod Phase:** `%s`\n", data.Pod.Status.Phase))
+		if data.Pod.Spec.NodeName != "" {
+			comment.WriteString(fmt.Sprintf("- **Node:** `%s`\n", data.Pod.Spec.NodeName))
+		}
 	}
+	comment.WriteString(fmt.Sprintf("- **Issue Duration:** %v\n", data.Duration.Round(time.Second)))
+	comment.WriteString(fmt.Sprintf("- **Detected At:** %s\n\n", time.Now().Format("2006-01-02 15:04:05 MST")))
 
-	// Append update to existing body
-	updateText := fmt.Sprintf("\n\n---\n\n## Update: %s\n\n",
-		time.Now().Format("2006-01-02 15:04:05 MST"))
-	updateText += fmt.Sprintf("Pod issue still present after %v.\n\n", data.Duration.Round(time.Second))
-	updateText += "**Current Issues:**\n"
+	comment.WriteString("**Detected Issues:**\n")
 	for i, issue := range data.Issues {
-		updateText += fmt.Sprintf("%d. %s\n", i+1, issue)
+		comment.WriteString(fmt.Sprintf("%d. %s\n", i+1, issue))
 	}
 
-	newBody := existingIssue.GetBody() + updateText
-
-	issueRequest := &github.IssueRequest{
-		Body: github.String(newBody),
-	}
-
-	issue, _, err := c.client.Issues.Edit(c.ctx, c.owner, c.repo, issueNumber, issueRequest)
+	_, _, err := c.client.Issues.CreateComment(c.ctx, c.owner, c.repo, issueNumber, &github.IssueComment{
+		Body: github.String(comment.String()),
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to update issue: %v", err)
+		return fmt.Errorf("failed to add comment: %v", err)
 	}
-
-	return issue, nil
+	return nil
 }
 
 // CloseIssue closes an issue when a pod problem is resolved
