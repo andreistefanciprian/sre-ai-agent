@@ -13,6 +13,7 @@ type fakeIssueManager struct {
 	created, commented []string // pod names
 	closed             []int
 	existing           *github.Issue
+	podReported        bool // answer of PodAlreadyReported
 }
 
 func (f *fakeIssueManager) CreateIssue(d *PodIssueData) (*github.Issue, error) {
@@ -25,6 +26,9 @@ func (f *fakeIssueManager) FindExistingIssue(k8s.Workload, string) (*github.Issu
 func (f *fakeIssueManager) AddUpdateComment(_ int, d *PodIssueData) error {
 	f.commented = append(f.commented, d.PodName)
 	return nil
+}
+func (f *fakeIssueManager) PodAlreadyReported(*github.Issue, *PodIssueData) (bool, error) {
+	return f.podReported, nil
 }
 func (f *fakeIssueManager) CloseIssue(n int, _ string) error {
 	f.closed = append(f.closed, n)
@@ -75,6 +79,20 @@ func TestExistingGitHubIssueIsReusedAfterRestart(t *testing.T) {
 
 	if len(m.created) != 0 || len(m.commented) != 1 {
 		t.Errorf("expected comment on existing issue, created=%v commented=%v", m.created, m.commented)
+	}
+}
+
+func TestPodAlreadyInExistingIssueIsNotCommentedAgain(t *testing.T) {
+	m := &fakeIssueManager{existing: &github.Issue{Number: github.Int(7)}, podReported: true}
+	r := NewIssueReporter(m, "test-cluster")
+
+	report(t, r, webDeployment, "web-1")
+
+	if len(m.created) != 0 || len(m.commented) != 0 {
+		t.Errorf("expected nothing to be posted, created=%v commented=%v", m.created, m.commented)
+	}
+	if n, ok := r.GetIssueNumber(webDeployment); !ok || n != 7 {
+		t.Errorf("expected issue 7 to be cached, got %d %v", n, ok)
 	}
 }
 

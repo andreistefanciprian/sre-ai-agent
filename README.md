@@ -10,6 +10,43 @@ Issue detail with LLM analysis and remediation steps:
 
 ![GitHub Issue Details](gh_issue_details.png)
 
+## How it works
+```mermaid
+flowchart TD
+    K8s[("Kubernetes API<br/>(read-only)")] -->|pod add / update / delete,<br/>resync every -resync| Informer[Pod informer]
+    Informer --> Detect{"detectPodIssues<br/>failed or stuck pod?"}
+
+    Detect -->|healthy| Recovered{"Was the pod tracked<br/>as problematic?"}
+    Recovered -->|no| Ignore([ignore])
+    Recovered -->|yes| LastPod{"Any other problem pod<br/>in the same workload?"}
+    LastPod -->|yes| Keep([keep the issue open])
+    LastPod -->|no| Close[Close the GitHub issue<br/>with a resolution comment]
+
+    Detect -->|problem| Resolve["Resolve workload<br/>Pod → ReplicaSet → Deployment"]
+    Resolve --> Track["Track the pod and start a timer<br/>(-issue-wait filters transient problems)"]
+    Track -->|"timer fires, problem still present"| LLM{"-llm enabled?"}
+    LLM -->|yes| OpenAI["OpenAI analysis<br/>summary + root causes"]
+    LLM -->|no| Report
+    OpenAI --> Report{"-github enabled?"}
+    Report -->|no| Console([print report to console])
+    Report -->|yes| Find{"Issue for this<br/>workload exists?"}
+
+    Find -->|no| Create["Create issue<br/>one per workload"]
+    Find -->|"yes (cache or GitHub lookup)"| Seen{"Pod already in the<br/>description or a comment?"}
+    Seen -->|yes| Skip([post nothing])
+    Seen -->|no| Comment[Add a comment<br/>for the new pod]
+```
+
+**Detected problems:** containers that fail to start (any waiting reason except `ContainerCreating` and
+`PodInitializing`, for example `ImagePullBackOff`, `CreateContainerConfigError`, `CrashLoopBackOff`),
+terminated containers with a non-zero exit code, failed pods, and pods Pending for more than a minute
+(with the scheduler's reason when the pod cannot be scheduled).
+
+**One issue per workload:** replicas of a Deployment share one GitHub issue. The first failing pod
+creates it, later pods are added as comments, and the issue closes when no pod of the workload is
+failing. Hidden markers in the description and comments let the agent recognise pods it already
+reported after a restart.
+
 ## Prerequisites
 
 - Go 1.21+
