@@ -89,6 +89,14 @@ func (r *IssueReporter) ReportPodIssueWithAnalysis(
 	}
 	if existingIssue != nil {
 		r.issueCache[key] = existingIssue.GetNumber()
+		// After an agent restart the pod may already be in the issue (description or comment)
+		reported, err := r.client.PodAlreadyReported(existingIssue, data)
+		if err != nil {
+			return fmt.Errorf("failed to check issue #%d for pod %s: %v", existingIssue.GetNumber(), podName, err)
+		}
+		if reported {
+			return nil
+		}
 		if err := r.client.AddUpdateComment(existingIssue.GetNumber(), data); err != nil {
 			return fmt.Errorf("failed to comment on existing issue #%d: %v", existingIssue.GetNumber(), err)
 		}

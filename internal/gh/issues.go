@@ -58,12 +58,19 @@ func (c *Client) generateIssueTitle(data *PodIssueData) string {
 	return issueTitle(data.ClusterName, data.Workload)
 }
 
+// podMarker returns a hidden HTML comment that identifies a pod inside an issue description or
+// comment. It lets the agent tell, for example after a restart, that a pod was already reported.
+func podMarker(data *PodIssueData) string {
+	return fmt.Sprintf("<!-- sre-agent:pod=%s/%s -->", data.Namespace, data.PodName)
+}
+
 // generateIssueBody creates a detailed markdown body for the GitHub issue
 func (c *Client) generateIssueBody(data *PodIssueData) string {
 	var body strings.Builder
 
 	// Header
 	body.WriteString("## Workload Issue Report\n\n")
+	body.WriteString(podMarker(data) + "\n")
 	body.WriteString(fmt.Sprintf("- **Workload:** `%s`\n", data.Workload))
 	body.WriteString("\n*Other pods of this workload that fail are added as comments below.*\n\n")
 
@@ -223,6 +230,7 @@ func (c *Client) FindExistingIssue(workload k8s.Workload, clusterName string) (*
 // The issue description is left untouched, so subscribers are notified and the history is kept.
 func (c *Client) AddUpdateComment(issueNumber int, data *PodIssueData) error {
 	var comment strings.Builder
+	comment.WriteString(podMarker(data) + "\n")
 	comment.WriteString(fmt.Sprintf("## Another pod is affected: `%s`\n\n", data.PodName))
 	comment.WriteString(fmt.Sprintf("- **Workload:** `%s`\n", data.Workload))
 	comment.WriteString(fmt.Sprintf("- **Namespace:** `%s`\n", data.Namespace))
@@ -247,6 +255,33 @@ func (c *Client) AddUpdateComment(issueNumber int, data *PodIssueData) error {
 		return fmt.Errorf("failed to add comment: %v", err)
 	}
 	return nil
+}
+
+// PodAlreadyReported reports whether the issue already mentions the pod, either in its
+// description (first affected pod) or in one of its comments. The agent keeps no state between
+// restarts, so this check prevents posting the same pod again after a restart.
+func (c *Client) PodAlreadyReported(issue *github.Issue, data *PodIssueData) (bool, error) {
+	marker := podMarker(data)
+	if strings.Contains(issue.GetBody(), marker) {
+		return true, nil
+	}
+
+	opts := &github.IssueListCommentsOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		comments, resp, err := c.client.Issues.ListComments(c.ctx, c.owner, c.repo, issue.GetNumber(), opts)
+		if err != nil {
+			return false, fmt.Errorf("failed to list comments of issue #%d: %v", issue.GetNumber(), err)
+		}
+		for _, comment := range comments {
+			if strings.Contains(comment.GetBody(), marker) {
+				return true, nil
+			}
+		}
+		if resp.NextPage == 0 {
+			return false, nil
+		}
+		opts.Page = resp.NextPage
+	}
 }
 
 // CloseIssue closes an issue when a pod problem is resolved

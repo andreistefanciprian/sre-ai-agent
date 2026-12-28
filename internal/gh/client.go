@@ -19,6 +19,7 @@ type IssueManager interface {
 	CreateIssue(data *PodIssueData) (*github.Issue, error)
 	FindExistingIssue(workload k8s.Workload, clusterName string) (*github.Issue, error)
 	AddUpdateComment(issueNumber int, data *PodIssueData) error
+	PodAlreadyReported(issue *github.Issue, data *PodIssueData) (bool, error)
 	CloseIssue(issueNumber int, resolution string) error
 }
 
