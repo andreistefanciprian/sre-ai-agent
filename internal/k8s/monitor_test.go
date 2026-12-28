@@ -136,3 +136,104 @@ func TestDeletingHealthyPodDoesNotCloseIssue(t *testing.T) {
 		t.Fatalf("deleting a healthy replica closed the workload issue: %v", reporter.resolved)
 	}
 }
+
+func podWithWaiting(reason string) *corev1.Pod {
+	pod := newPod("p", nil, nil)
+	pod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "app",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: "details"}},
+		}},
+	}
+	return pod
+}
+
+func TestFailingWaitReasonsAreDetectedInPendingPods(t *testing.T) {
+	// Kubelet start failures (pkg/kubelet: images/types.go, kuberuntime_container.go, sync_result.go)
+	failures := []string{
+		"ErrImagePull", "ImagePullBackOff", "ImageInspectError", "ErrImageNeverPull", "InvalidImageName",
+		"CreateContainerConfigError", "CreateContainerError", "RunContainerError",
+		"PreCreateHookError", "PreStartHookError", "PostStartHookError",
+		"CrashLoopBackOff",
+	}
+	pm := &PodMonitor{logger: NewLogger(LogLevelError)}
+	for _, reason := range failures {
+		t.Run(reason, func(t *testing.T) {
+			issues := pm.detectPodIssues(podWithWaiting(reason))
+			if len(issues) != 1 {
+				t.Fatalf("expected 1 issue, got %v", issues)
+			}
+			if want := "Container 'app' not ready: " + reason + " - details"; issues[0] != want {
+				t.Errorf("got %q, want %q", issues[0], want)
+			}
+		})
+	}
+}
+
+func TestNormalWaitReasonsAreNotReported(t *testing.T) {
+	pm := &PodMonitor{logger: NewLogger(LogLevelError)}
+	for _, reason := range []string{"ContainerCreating", "PodInitializing", ""} {
+		t.Run("reason="+reason, func(t *testing.T) {
+			if issues := pm.detectPodIssues(podWithWaiting(reason)); len(issues) != 0 {
+				t.Errorf("expected no issues, got %v", issues)
+			}
+		})
+	}
+}
+
+func TestInitContainerStartFailureIsReported(t *testing.T) {
+	pod := newPod("p", nil, nil)
+	pod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name: "migrate",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+				Reason: "CreateContainerConfigError", Message: `configmap "db" not found`}},
+		}},
+	}
+	pm := &PodMonitor{logger: NewLogger(LogLevelError)}
+	issues := pm.detectPodIssues(pod)
+	want := `Init container 'migrate' not ready: CreateContainerConfigError - configmap "db" not found`
+	if len(issues) != 1 || issues[0] != want {
+		t.Errorf("got %v, want [%q]", issues, want)
+	}
+}
+
+func TestUnschedulablePodIsExplainedAfterGracePeriod(t *testing.T) {
+	scheduled := func(reason string, age time.Duration) *corev1.Pod {
+		pod := newPod("p", nil, nil)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-age))
+		pod.Status = corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+				Reason: reason, Message: "0/1 nodes are available: Insufficient cpu.",
+			}},
+		}
+		return pod
+	}
+	pm := &PodMonitor{logger: NewLogger(LogLevelError)}
+
+	t.Run("unschedulable for more than a minute", func(t *testing.T) {
+		issues := pm.detectPodIssues(scheduled("Unschedulable", 2*time.Minute))
+		if len(issues) != 2 {
+			t.Fatalf("expected pending + scheduling issue, got %v", issues)
+		}
+		want := "Pod cannot be scheduled: Unschedulable - 0/1 nodes are available: Insufficient cpu."
+		if issues[1] != want {
+			t.Errorf("got %q, want %q", issues[1], want)
+		}
+	})
+	t.Run("unschedulable for a few seconds is ignored", func(t *testing.T) {
+		if issues := pm.detectPodIssues(scheduled("Unschedulable", 10*time.Second)); len(issues) != 0 {
+			t.Errorf("expected no issues, got %v", issues)
+		}
+	})
+	t.Run("scheduling gated is not a failure", func(t *testing.T) {
+		issues := pm.detectPodIssues(scheduled("SchedulingGated", 2*time.Minute))
+		if len(issues) != 1 { // only the generic pending issue
+			t.Errorf("expected only the pending issue, got %v", issues)
+		}
+	})
+}

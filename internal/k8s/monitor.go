@@ -299,17 +299,21 @@ func (pm *PodMonitor) detectPodIssues(pod *corev1.Pod) []string {
 	// Check if pod is stuck in pending
 	if pod.Status.Phase == corev1.PodPending {
 		podAge := time.Since(pod.CreationTimestamp.Time)
-		if podAge > 1*time.Minute {
+		if podAge > pendingGracePeriod {
 			issues = append(issues, fmt.Sprintf("Pod stuck in Pending state for %v", podAge.Round(time.Second)))
+			// Explain why the scheduler could not place the pod (e.g. insufficient cpu)
+			if cond := schedulingFailure(pod); cond != nil {
+				issues = append(issues, fmt.Sprintf("Pod cannot be scheduled: %s - %s", cond.Reason, cond.Message))
+			}
 		}
 	}
 
 	// Check container statuses
 	for _, containerStatus := range pod.Status.ContainerStatuses {
-		// Check if container is not ready. A container that cannot pull its image never
-		// starts, so its pod stays Pending and must be checked regardless of the phase.
+		// Check if container is not ready. A container that fails to start (bad image, missing
+		// ConfigMap, ...) never runs, so its pod stays Pending and must be checked regardless of the phase.
 		waiting := containerStatus.State.Waiting
-		if !containerStatus.Ready && (pod.Status.Phase == corev1.PodRunning || isImagePullFailure(waiting)) {
+		if !containerStatus.Ready && (pod.Status.Phase == corev1.PodRunning || isFailingWaitState(waiting)) {
 			if waiting != nil {
 				issues = append(issues, fmt.Sprintf("Container '%s' not ready: %s - %s",
 					containerStatus.Name,
@@ -341,12 +345,11 @@ func (pm *PodMonitor) detectPodIssues(pod *corev1.Pod) []string {
 
 	// Check init container statuses
 	for _, initStatus := range pod.Status.InitContainerStatuses {
-		if initStatus.State.Waiting != nil &&
-			(initStatus.State.Waiting.Reason == "ImagePullBackOff" ||
-				initStatus.State.Waiting.Reason == "ErrImagePull") {
-			issues = append(issues, fmt.Sprintf("Init container '%s': %s",
+		if isFailingWaitState(initStatus.State.Waiting) {
+			issues = append(issues, fmt.Sprintf("Init container '%s' not ready: %s - %s",
 				initStatus.Name,
-				initStatus.State.Waiting.Reason))
+				initStatus.State.Waiting.Reason,
+				initStatus.State.Waiting.Message))
 		}
 	}
 
@@ -602,7 +605,35 @@ func countRestarts(pod *corev1.Pod) int32 {
 	return restarts
 }
 
-// isImagePullFailure reports whether a container is waiting because its image cannot be pulled.
-func isImagePullFailure(waiting *corev1.ContainerStateWaiting) bool {
-	return waiting != nil && (waiting.Reason == "ErrImagePull" || waiting.Reason == "ImagePullBackOff")
+// pendingGracePeriod is how long a pod may stay Pending before it is reported.
+const pendingGracePeriod = time.Minute
+
+// normalWaitingReasons are the only waiting reasons the kubelet sets on a healthy container
+// that has not started yet (pkg/kubelet/kubelet_pods.go: ContainerCreating, PodInitializing).
+// Every other reason is a start failure, for example ErrImagePull, ImagePullBackOff,
+// InvalidImageName, CreateContainerConfigError, CreateContainerError, RunContainerError or
+// CrashLoopBackOff. A deny list of normal reasons stays correct when Kubernetes adds new
+// failure reasons.
+var normalWaitingReasons = map[string]bool{
+	"":                  true,
+	"ContainerCreating": true,
+	"PodInitializing":   true,
+}
+
+// isFailingWaitState reports whether a container is waiting because it failed to start.
+func isFailingWaitState(waiting *corev1.ContainerStateWaiting) bool {
+	return waiting != nil && !normalWaitingReasons[waiting.Reason]
+}
+
+// schedulingFailure returns the PodScheduled condition when the scheduler could not place the pod.
+// SchedulingGated is excluded on purpose: the pod is held back deliberately, which is not a failure.
+func schedulingFailure(pod *corev1.Pod) *corev1.PodCondition {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse &&
+			(cond.Reason == corev1.PodReasonUnschedulable || cond.Reason == corev1.PodReasonSchedulerError) {
+			return cond
+		}
+	}
+	return nil
 }
