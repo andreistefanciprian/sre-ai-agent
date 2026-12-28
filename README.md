@@ -14,6 +14,7 @@ Issue detail with LLM analysis and remediation steps:
 
 - Go 1.21+
 - Access to a Kubernetes cluster (via kubeconfig or in-cluster config)
+- Read-only RBAC: `get`/`list`/`watch` on `pods` and `namespaces`, and `get` on `replicasets` (used to group replicas under their Deployment)
 - (Optional) OpenAI API key for LLM analysis
 - (Optional) GitHub token or GitHub App credentials for issue creation
 

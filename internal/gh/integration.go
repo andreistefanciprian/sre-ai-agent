@@ -2,18 +2,23 @@ package gh
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
+	"github.com/andreistefanciprian/sre-ai-agent/internal/k8s"
 	corev1 "k8s.io/api/core/v1"
 )
 
-// IssueReporter handles reporting pod issues to GitHub
+// IssueReporter handles reporting pod issues to GitHub.
+// There is one GitHub issue per workload (for example a Deployment), not per pod.
 type IssueReporter struct {
 	client      IssueManager
 	clusterName string
 	enabled     bool
+
 	// Track created issues to avoid duplicates
-	issueCache map[string]int // key: namespace/podName, value: issue number
+	mu         sync.Mutex
+	issueCache map[string]int // key: workload key (namespace/Kind/name), value: issue number
 }
 
 // NewIssueReporter creates a new GitHub issue reporter
@@ -27,21 +32,22 @@ func NewIssueReporter(client IssueManager, clusterName string) *IssueReporter {
 }
 
 // ReportPodIssue reports a pod issue to GitHub
-// If an issue already exists for this pod, it updates it instead
+// If an issue already exists for the pod's workload, it adds a comment instead
 func (r *IssueReporter) ReportPodIssue(
+	workload k8s.Workload,
 	podName string,
-	namespace string,
 	issues []string,
 	duration time.Duration,
 	pod *corev1.Pod,
 ) error {
-	return r.ReportPodIssueWithAnalysis(podName, namespace, issues, duration, pod, "", nil)
+	return r.ReportPodIssueWithAnalysis(workload, podName, issues, duration, pod, "", nil)
 }
 
-// ReportPodIssueWithAnalysis reports a pod issue to GitHub with LLM analysis
+// ReportPodIssueWithAnalysis reports a pod issue to GitHub with LLM analysis.
+// If an issue already exists for the pod's workload, a comment is added to it instead of creating a new one.
 func (r *IssueReporter) ReportPodIssueWithAnalysis(
+	workload k8s.Workload,
 	podName string,
-	namespace string,
 	issues []string,
 	duration time.Duration,
 	pod *corev1.Pod,
@@ -52,11 +58,14 @@ func (r *IssueReporter) ReportPodIssueWithAnalysis(
 		return fmt.Errorf("GitHub integration is not enabled")
 	}
 
-	podKey := fmt.Sprintf("%s/%s", namespace, podName)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
+	key := workload.Key()
 	data := &PodIssueData{
+		Workload:      workload,
 		PodName:       podName,
-		Namespace:     namespace,
+		Namespace:     workload.Namespace,
 		Issues:        issues,
 		Duration:      duration,
 		Pod:           pod,
@@ -65,28 +74,23 @@ func (r *IssueReporter) ReportPodIssueWithAnalysis(
 		LLMRootCauses: llmRootCauses,
 	}
 
-	// Check if we already have an issue for this pod
-	if issueNumber, exists := r.issueCache[podKey]; exists {
-		// Update existing issue
-		_, err := r.client.UpdateIssue(issueNumber, data)
-		if err != nil {
-			return fmt.Errorf("failed to update issue #%d: %v", issueNumber, err)
+	// Check if we already have an issue for this workload
+	if issueNumber, exists := r.issueCache[key]; exists {
+		if err := r.client.AddUpdateComment(issueNumber, data); err != nil {
+			return fmt.Errorf("failed to comment on issue #%d: %v", issueNumber, err)
 		}
 		return nil
 	}
 
-	// Check if an issue already exists in GitHub
-	existingIssue, err := r.client.FindExistingIssue(namespace, podName)
+	// Check if an issue already exists in GitHub (e.g. created before an agent restart)
+	existingIssue, err := r.client.FindExistingIssue(workload, r.clusterName)
 	if err != nil {
 		return fmt.Errorf("failed to search for existing issue: %v", err)
 	}
-
 	if existingIssue != nil {
-		// Update existing issue
-		r.issueCache[podKey] = existingIssue.GetNumber()
-		_, err := r.client.UpdateIssue(existingIssue.GetNumber(), data)
-		if err != nil {
-			return fmt.Errorf("failed to update existing issue #%d: %v", existingIssue.GetNumber(), err)
+		r.issueCache[key] = existingIssue.GetNumber()
+		if err := r.client.AddUpdateComment(existingIssue.GetNumber(), data); err != nil {
+			return fmt.Errorf("failed to comment on existing issue #%d: %v", existingIssue.GetNumber(), err)
 		}
 		return nil
 	}
@@ -96,26 +100,25 @@ func (r *IssueReporter) ReportPodIssueWithAnalysis(
 	if err != nil {
 		return fmt.Errorf("failed to create issue: %v", err)
 	}
-
-	// Cache the issue number
-	r.issueCache[podKey] = issue.GetNumber()
-
+	r.issueCache[key] = issue.GetNumber()
 	return nil
 }
 
-// ResolvePodIssue closes the GitHub issue for a resolved pod problem
-func (r *IssueReporter) ResolvePodIssue(namespace, podName string, duration time.Duration) error {
+// ResolvePodIssue closes the GitHub issue of a workload whose pods have all recovered.
+// The caller decides when the workload is healthy; this method does not check.
+func (r *IssueReporter) ResolvePodIssue(workload k8s.Workload, duration time.Duration) error {
 	if !r.enabled {
 		return nil // Silently succeed if not enabled
 	}
 
-	podKey := fmt.Sprintf("%s/%s", namespace, podName)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	// Check if we have a cached issue number
-	issueNumber, exists := r.issueCache[podKey]
+	key := workload.Key()
+	issueNumber, exists := r.issueCache[key]
 	if !exists {
 		// Try to find it in GitHub
-		existingIssue, err := r.client.FindExistingIssue(namespace, podName)
+		existingIssue, err := r.client.FindExistingIssue(workload, r.clusterName)
 		if err != nil || existingIssue == nil {
 			// No issue to close
 			return nil
@@ -123,18 +126,13 @@ func (r *IssueReporter) ResolvePodIssue(namespace, podName string, duration time
 		issueNumber = existingIssue.GetNumber()
 	}
 
-	// Close the issue
-	resolution := fmt.Sprintf("Pod `%s/%s` issue resolved after %v.",
-		namespace, podName, duration.Round(time.Second))
-
-	err := r.client.CloseIssue(issueNumber, resolution)
-	if err != nil {
+	resolution := fmt.Sprintf("All pods of `%s` in namespace `%s` are healthy again after %v.",
+		workload, workload.Namespace, duration.Round(time.Second))
+	if err := r.client.CloseIssue(issueNumber, resolution); err != nil {
 		return fmt.Errorf("failed to close issue #%d: %v", issueNumber, err)
 	}
 
-	// Remove from cache
-	delete(r.issueCache, podKey)
-
+	delete(r.issueCache, key)
 	return nil
 }
 
@@ -143,9 +141,10 @@ func (r *IssueReporter) IsEnabled() bool {
 	return r.enabled
 }
 
-// GetIssueNumber returns the GitHub issue number for a pod, if one exists in cache
-func (r *IssueReporter) GetIssueNumber(namespace, podName string) (int, bool) {
-	podKey := fmt.Sprintf("%s/%s", namespace, podName)
-	issueNumber, exists := r.issueCache[podKey]
+// GetIssueNumber returns the GitHub issue number for a workload, if one exists in cache
+func (r *IssueReporter) GetIssueNumber(workload k8s.Workload) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	issueNumber, exists := r.issueCache[workload.Key()]
 	return issueNumber, exists
 }
